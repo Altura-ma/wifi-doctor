@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# wifi-doctor: diagnose a slow or unstable Wi-Fi on macOS and tell you what to change on your router.
+# No sudo, no install, no dependencies. MIT License. https://github.com/Altura-ma/wifi-doctor
+set -uo pipefail
+
+VERSION="0.1.0"
+PINGS=20
+SPEED=1
+INPUT=""   # for tests: path to saved `system_profiler SPAirPortDataType` output
+
+usage() {
+  cat <<EOF
+wifi-doctor $VERSION - find out why your Wi-Fi is slow and what to change on your router.
+
+Usage: wifi-doctor [--quick] [--pings N] [--no-color]
+
+  --quick      skip the speed test (about 20 s faster)
+  --pings N    pings per target (default $PINGS)
+  --no-color   plain output
+
+Nothing is sent anywhere except the pings and Apple's own speed test (networkQuality).
+Network names are never printed.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --quick) SPEED=0 ;;
+    --pings) PINGS="${2:-20}"; shift ;;
+    --no-color) NO_COLOR=1 ;;
+    --input) INPUT="$2"; SPEED=0; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -v|--version) echo "$VERSION"; exit 0 ;;
+    *) echo "Unknown option: $1"; usage; exit 1 ;;
+  esac
+  shift
+done
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  B=$'\e[1m'; D=$'\e[2m'; R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; C=$'\e[36m'; N=$'\e[0m'
+else
+  B=""; D=""; R=""; G=""; Y=""; C=""; N=""
+fi
+
+if [ -z "$INPUT" ] && [ "$(uname)" != "Darwin" ]; then
+  echo "wifi-doctor runs on macOS only (it reads Apple's Wi-Fi report)."; exit 1
+fi
+
+# ---------- 1. Wi-Fi radio data ----------
+if [ -n "$INPUT" ]; then SP=$(cat "$INPUT"); else SP=$(system_profiler SPAirPortDataType 2>/dev/null); fi
+
+# One line per network: kind channel band width rssi noise phy security rate
+RECORDS=$(printf '%s\n' "$SP" | awk '
+  /Current Network Information:/ { sect="cur"; next }
+  /Other Local Wi-Fi Networks:/  { flush(); sect="nb"; next }
+  /^ {6}[A-Za-z]/ && !/^ {7}/ { if (sect!="") { flush(); sect="" } }
+  function flush() { if (ch!="") print kind, ch, band, width, rssi, noise, phy, sec, rate; ch=""; rssi=""; noise=""; phy="-"; sec="-"; rate="-" }
+  sect!="" && /^ +[^ ].*:$/ && !/Channel|Signal|PHY|Security|Rate|Network Type|Country|MCS/ { flush(); kind=sect; next }
+  sect!="" && /Channel:/ { ch=$2; band=($3 ~ /2GHz/) ? "2.4" : ($3 ~ /6GHz/ ? "6" : "5"); width=$4; gsub(/[^0-9]/,"",width); if (width=="") width=20 }
+  sect!="" && /Signal \/ Noise:/ { rssi=$4; noise=$7 }
+  sect!="" && /PHY Mode:/ { phy=$3 }
+  sect!="" && /Security:/ { $1=""; sub(/^ /,""); sec=$0; gsub(/ /,"_",sec) }
+  sect!="" && /Transmit Rate:/ { rate=$3 }
+  END { flush() }')
+
+CUR=$(printf '%s\n' "$RECORDS" | awk '$1=="cur"' | head -1)
+if [ -z "$CUR" ]; then
+  echo "${R}Not connected to Wi-Fi.${N} Connect to your network and run again."; exit 1
+fi
+read -r _ CH BAND WIDTH RSSI NOISE PHY SEC RATE <<<"$CUR"
+
+ISSUES=()   # "severity|text"
+GW=""; HOTSPOT=0
+if [ -z "$INPUT" ]; then GW=$(route -n get default 2>/dev/null | awk '/gateway:/{print $2}'); fi
+case "$GW" in 172.20.10.*) HOTSPOT=1 ;; esac
+add() { ISSUES+=("$1|$2"); }
+
+echo
+echo "${B}Wi-Fi Doctor${N} ${D}v$VERSION${N}"
+echo
+
+# ---------- 2. Connection quality ----------
+SNR=$(( ${RSSI:-0} - ${NOISE:-0} ))
+rate_sig() {
+  if   [ "$RSSI" -ge -55 ]; then echo "${G}excellent${N}"
+  elif [ "$RSSI" -ge -67 ]; then echo "${G}good${N}"
+  elif [ "$RSSI" -ge -75 ]; then echo "${Y}weak${N}"
+  else echo "${R}very weak${N}"; fi
+}
+echo "${B}Your connection${N}"
+printf '  %-14s %s GHz, channel %s, %s MHz, %s\n' "Band" "$BAND" "$CH" "$WIDTH" "$PHY"
+printf '  %-14s %s dBm (%s), noise %s dBm, SNR %s dB\n' "Signal" "$RSSI" "$(rate_sig)" "$NOISE" "$SNR"
+printf '  %-14s %s Mbps\n' "Link rate" "$RATE"
+printf '  %-14s %s\n' "Security" "${SEC//_/ }"
+
+[ "$RSSI" -lt -75 ] && add fail "Signal is very weak ($RSSI dBm). Move closer to the router, raise it off the floor, or keep walls and metal out of the way."
+[ "$RSSI" -ge -75 ] && [ "$RSSI" -lt -67 ] && add warn "Signal is weak ($RSSI dBm). Expect drops on video calls. Moving the router to a central, raised spot helps most."
+[ "$SNR" -lt 20 ] && add warn "Signal-to-noise ratio is low ($SNR dB). Something nearby is noisy: microwave, baby monitor, USB 3 hub next to the Mac."
+if [ "$BAND" = "2.4" ]; then
+  add warn "You're on 2.4 GHz: slower and more crowded. If your router has 5 GHz, connect to it (it is often the same name with 5G or _5GHz)."
+fi
+case "$SEC" in
+  *None*|*Open*) add fail "Your network has no password. Anyone nearby can use it and see unencrypted traffic. Turn on WPA2/WPA3." ;;
+  *WEP*) add fail "WEP security can be cracked in minutes. Switch to WPA2 or WPA3 in the router settings." ;;
+  *WPA2/WPA3*|*WPA3*) ;;
+  *WPA2*) add info "Security is WPA2. If all your devices support it, choose WPA2/WPA3 mixed mode in the router." ;;
+esac
+case "$PHY" in *802.11b/g*|*802.11g) add warn "Your Mac connected in an old mode ($PHY). Check that the router is not limited to legacy 802.11b/g." ;; esac
+
+# ---------- 3. Channel congestion ----------
+# Score each candidate channel by the neighbors that overlap it, weighted by their signal.
+CONG=$(printf '%s\n' "$RECORDS" | awk -v band="$BAND" -v cur="$CH" -v curw="$WIDTH" -v currssi="$RSSI" '
+  function lo(ch, w,   b) {  # first 20 MHz channel of a 5 GHz block
+    if (w>=160) { if (ch>=36&&ch<=64) return 36; if (ch>=100&&ch<=128) return 100; if (ch>=149) return 149 }
+    if (w>=80)  { if (ch>=149) return 149+int((ch-149)/16)*16; if (ch>=100) return 100+int((ch-100)/16)*16; return 36+int((ch-36)/16)*16 }
+    if (w>=40)  { if (ch>=149) return 149+int((ch-149)/8)*8; if (ch>=100) return 100+int((ch-100)/8)*8; return 36+int((ch-36)/8)*8 }
+    return ch }
+  function hi(ch, w) { return lo(ch,w) + (w/20-1)*4 }
+  function weight(r) { return r>=-60 ? 3 : (r>=-75 ? 2 : 1) }
+  function overlap(a, aw, b, bw) {
+    if (band=="2.4") return (a-b<5 && b-a<5)
+    return !(hi(a,aw) < lo(b,bw) || hi(b,bw) < lo(a,aw)) }
+  $1=="nb" && $3==band {
+    if ($2==cur && $4==curw && ($5-currssi)<=3 && (currssi-$5)<=3) next   # your own router seen twice
+    n++; nc[n]=$2; nw[n]=$4; nr[n]=$5 }
+  END {
+    if (band=="2.4") split("1 6 11", cand, " ")
+    else if (band=="5") split("36 52 100 116 132 149", cand, " ")
+    else { print "none"; exit }
+    best=""; bests=1e9; curs=0; cnt=0
+    for (i=1;i<=n;i++) if (overlap(cur,curw,nc[i],nw[i])) { curs+=weight(nr[i]); cnt++ }
+    for (k in cand) { c=cand[k]; s=0
+      for (i=1;i<=n;i++) if (overlap(c,curw,nc[i],nw[i])) s+=weight(nr[i])
+      if (s<bests || (s==bests && c==cur)) { bests=s; best=c } }
+    print n, cnt, curs, best, bests }')
+read -r NB_TOTAL NB_SAME CUR_SCORE BEST_CH BEST_SCORE <<<"$CONG"
+
+echo
+echo "${B}Neighbors on ${BAND} GHz${N}"
+if [ "$NB_TOTAL" = "none" ]; then
+  echo "  6 GHz: no channel advice needed, it is almost never crowded."
+else
+  printf '  %-14s %s networks visible, %s overlap your channel %s (congestion score %s)\n' "Seen" "$NB_TOTAL" "$NB_SAME" "$CH" "$CUR_SCORE"
+  if [ "$BEST_CH" != "$CH" ] && [ $((CUR_SCORE - BEST_SCORE)) -ge 3 ]; then
+    dfs=""; if [ "$BAND" = "5" ] && [ "$BEST_CH" -ge 52 ] && [ "$BEST_CH" -le 144 ]; then dfs=" (DFS channel: the router may wait 1 min at boot to check for radar, that is normal)"; fi
+    printf '  %-14s %s\n' "Best channel" "${G}$BEST_CH${N} (score $BEST_SCORE)"
+    [ "$HOTSPOT" = 0 ] && add warn "Channel $CH is crowded. In your router's Wi-Fi settings, set the ${BAND} GHz channel to $BEST_CH instead of Auto$dfs."
+  else
+    printf '  %-14s %s\n' "Best channel" "${G}you are already on a good one${N}"
+  fi
+  if [ "$BAND" = "2.4" ] && [ "$WIDTH" -ge 40 ]; then add warn "2.4 GHz is set to ${WIDTH} MHz. Use 20 MHz: 40 MHz overlaps almost every neighbor."; fi
+fi
+
+# ---------- 4. Ping: Wi-Fi link vs internet ----------
+pingstats() {  # host -> "loss avg jitter"
+  ping -c "$PINGS" -i 0.2 -t $((PINGS / 2 + 5)) "$1" 2>/dev/null | awk -F'[ /=%]+' '
+    /packet loss/ { for (i=1;i<=NF;i++) if ($(i+1)=="packet") loss=$i }
+    /round-trip|rtt/ { avg=$(NF-2); jit=$(NF-1) }
+    END { if (loss=="") loss=100; if (avg=="") avg="-"; if (jit=="") jit="-"; print loss, avg, jit }'
+}
+if [ -z "$INPUT" ]; then
+  echo
+  echo "${B}Stability${N} ${D}($PINGS pings each)${N}"
+  if [ -n "$GW" ]; then
+    read -r GL GA GJ <<<"$(pingstats "$GW")"
+    printf '  %-14s loss %s%%, avg %s ms, jitter %s ms\n' "Router" "$GL" "$GA" "$GJ"
+  fi
+  read -r IL IA IJ <<<"$(pingstats 1.1.1.1)"
+  printf '  %-14s loss %s%%, avg %s ms, jitter %s ms\n' "Internet" "$IL" "$IA" "$IJ"
+
+  [ "$HOTSPOT" = 1 ] && add info "You're on an iPhone Personal Hotspot, not your home router. Channel advice is skipped: run this again on your home Wi-Fi."
+
+  gl=${GL%.*}; il=${IL%.*}
+  if [ -n "$GW" ] && [ "${gl:-0}" -ge 2 ]; then
+    add fail "Packets are lost between the Mac and the router (${GL}%). That is the Wi-Fi itself: fix the channel and the signal first."
+  elif [ "${il:-0}" -ge 2 ]; then
+    add warn "Wi-Fi to the router is clean, but ${IL}% is lost on the way to the internet. That points at the line or the provider, not the Wi-Fi."
+  fi
+  gj=${GJ%.*}; [ -n "$gj" ] && [ "$gj" != "-" ] && [ "$gj" -ge 30 ] && add warn "Ping to the router jumps a lot (jitter ${GJ} ms). Video calls will stutter. Usually congestion or interference."
+  if grep -q Connected <<<"$(scutil --nc list 2>/dev/null)"; then
+    add info "A VPN is connected. It adds latency to internet results: turn it off to measure your real line."
+  fi
+fi
+
+# ---------- 5. Speed (Apple networkQuality) ----------
+if [ "$SPEED" = 1 ] && command -v networkQuality >/dev/null; then
+  echo
+  echo "${B}Speed${N} ${D}(Apple networkQuality, ~20 s)${N}"
+  NQ=$(networkQuality -s 2>/dev/null)
+  DL=$(printf '%s\n' "$NQ" | awk -F': ' '/[Dd]ownlink capacity/{print $2}' | head -1)
+  UL=$(printf '%s\n' "$NQ" | awk -F': ' '/[Uu]plink capacity/{print $2}' | head -1)
+  RPM=$(printf '%s\n' "$NQ" | awk -F': ' '/[Rr]esponsiveness/{print $2}' | head -1)
+  printf '  %-14s %s\n' "Download" "${DL:-n/a}"
+  printf '  %-14s %s\n' "Upload" "${UL:-n/a}"
+  printf '  %-14s %s\n' "Responsiveness" "${RPM:-n/a}"
+  case "$RPM" in *Low*) add warn "Responsiveness is Low: the connection lags under load (bufferbloat). If your router has SQM or QoS, turn it on." ;; esac
+fi
+
+# ---------- 6. Verdict ----------
+echo
+nf=0; nw=0
+for i in "${ISSUES[@]+"${ISSUES[@]}"}"; do case "$i" in fail*) nf=$((nf+1));; warn*) nw=$((nw+1));; esac; done
+if [ $nf -eq 0 ] && [ $nw -eq 0 ]; then
+  echo "${G}${B}✔ Your Wi-Fi looks healthy.${N}"
+else
+  echo "${B}What to do${N} ${D}(most important first)${N}"
+fi
+for sev in fail warn info; do
+  for i in "${ISSUES[@]+"${ISSUES[@]}"}"; do
+    [ "${i%%|*}" = "$sev" ] || continue
+    case $sev in fail) icon="${R}✘${N}";; warn) icon="${Y}!${N}";; info) icon="${C}·${N}";; esac
+    echo "  $icon ${i#*|}"
+  done
+done
+echo
+echo "${D}Router settings are usually at http://192.168.1.1 or http://192.168.0.1. Change one thing at a time and run wifi-doctor again.${N}"
+echo
+[ $nf -gt 0 ] && exit 2
+exit 0
