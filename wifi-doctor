@@ -36,6 +36,9 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+case "$PINGS" in ''|*[!0-9]*) echo "--pings needs a number (got: $PINGS)"; exit 1 ;; esac
+[ "$PINGS" -lt 3 ] && PINGS=3
+
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   B=$'\e[1m'; D=$'\e[2m'; R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; C=$'\e[36m'; N=$'\e[0m'
 else
@@ -104,6 +107,7 @@ case "$SEC" in
   *None*|*Open*) add fail "Your network has no password. Anyone nearby can use it and see unencrypted traffic. Turn on WPA2/WPA3." ;;
   *WEP*) add fail "WEP security can be cracked in minutes. Switch to WPA2 or WPA3 in the router settings." ;;
   *WPA2/WPA3*|*WPA3*) ;;
+  *WPA/WPA2*) add warn "Security is WPA/WPA2 mixed: it keeps the old TKIP mode, which is weaker and caps speed on some routers. Choose WPA2 (AES) or WPA2/WPA3." ;;
   *WPA2*) add info "Security is WPA2. If all your devices support it, choose WPA2/WPA3 mixed mode in the router." ;;
 esac
 case "$PHY" in *802.11b/g*|*802.11g) add warn "Your Mac connected in an old mode ($PHY). Check that the router is not limited to legacy 802.11b/g." ;; esac
@@ -142,7 +146,8 @@ if [ "$NB_TOTAL" = "none" ]; then
   echo "  6 GHz: no channel advice needed, it is almost never crowded."
 else
   printf '  %-14s %s networks visible, %s overlap your channel %s (congestion score %s)\n' "Seen" "$NB_TOTAL" "$NB_SAME" "$CH" "$CUR_SCORE"
-  if [ "$BEST_CH" != "$CH" ] && [ $((CUR_SCORE - BEST_SCORE)) -ge 3 ]; then
+  # Neighbor scans vary between runs: only advise a change when the gap is clear.
+  if [ "$BEST_CH" != "$CH" ] && [ "$CUR_SCORE" -ge 4 ] && [ $((CUR_SCORE - BEST_SCORE)) -ge 3 ]; then
     dfs=""; if [ "$BAND" = "5" ] && [ "$BEST_CH" -ge 52 ] && [ "$BEST_CH" -le 144 ]; then dfs=" (DFS channel: the router may wait 1 min at boot to check for radar, that is normal)"; fi
     printf '  %-14s %s\n' "Best channel" "${G}$BEST_CH${N} (score $BEST_SCORE)"
     [ "$HOTSPOT" = 0 ] && add warn "Channel $CH is crowded. In your router's Wi-Fi settings, set the ${BAND} GHz channel to $BEST_CH instead of Auto$dfs."
@@ -177,6 +182,10 @@ if [ -z "$INPUT" ]; then
   elif [ "${il:-0}" -ge 2 ]; then
     add warn "Wi-Fi to the router is clean, but ${IL}% is lost on the way to the internet. That points at the line or the provider, not the Wi-Fi."
   fi
+  ga=${GA%.*}
+  if [ -n "$GW" ] && [ "$HOTSPOT" = 0 ] && [ "$ga" != "-" ] && [ "${ga:-0}" -ge 30 ]; then
+    add warn "Ping to your own router averages ${GA} ms (expected under 10 ms on Wi-Fi). Common causes: interference, a busy router, or macOS AirDrop/Handoff scanning. Retry with AirDrop set to Off; if it drops, that was the cause."
+  fi
   gj=${GJ%.*}; [ -n "$gj" ] && [ "$gj" != "-" ] && [ "$gj" -ge 30 ] && add warn "Ping to the router jumps a lot (jitter ${GJ} ms). Video calls will stutter. Usually congestion or interference."
   if grep -q Connected <<<"$(scutil --nc list 2>/dev/null)"; then
     add info "A VPN is connected. It adds latency to internet results: turn it off to measure your real line."
@@ -194,6 +203,7 @@ if [ "$SPEED" = 1 ] && command -v networkQuality >/dev/null; then
   printf '  %-14s %s\n' "Download" "${DL:-n/a}"
   printf '  %-14s %s\n' "Upload" "${UL:-n/a}"
   printf '  %-14s %s\n' "Responsiveness" "${RPM:-n/a}"
+  case "$RPM" in *Medium*) add info "Responsiveness is Medium: some lag under heavy load. SQM/QoS on the router can improve it." ;; esac
   case "$RPM" in *Low*) add warn "Responsiveness is Low: the connection lags under load (bufferbloat). If your router has SQM or QoS, turn it on." ;; esac
 fi
 
