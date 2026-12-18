@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Offline tests: feed saved system_profiler output, check the advice.
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 fail=0
 expect() { # fixture pattern description
   out=$(./wifi-doctor --input "test/fixtures/$1" --no-color)
@@ -13,5 +13,6 @@ expect weak-24ghz.txt "WEP security can be cracked" "flags WEP"
 expect weak-24ghz.txt "Signal is very weak" "flags weak signal"
 expect weak-24ghz.txt "Use 20 MHz" "flags 40 MHz on 2.4 GHz"
 expect weak-24ghz.txt "set the 2.4 GHz channel to 11" "2.4 GHz picks 11 when 1 and 6 are busy"
-./wifi-doctor --input test/fixtures/weak-24ghz.txt --no-color >/dev/null; [ $? -eq 2 ] && echo "ok   exit code 2 on problems" || { echo "FAIL exit code"; fail=1; }
+./wifi-doctor --input test/fixtures/weak-24ghz.txt --no-color >/dev/null
+if [ $? -eq 2 ]; then echo "ok   exit code 2 on problems"; else echo "FAIL exit code"; fail=1; fi
 exit $fail

@@ -90,7 +90,8 @@ rate_sig() {
 echo "${B}Your connection${N}"
 printf '  %-14s %s GHz, channel %s, %s MHz, %s\n' "Band" "$BAND" "$CH" "$WIDTH" "$PHY"
 printf '  %-14s %s dBm (%s), noise %s dBm, SNR %s dB\n' "Signal" "$RSSI" "$(rate_sig)" "$NOISE" "$SNR"
-printf '  %-14s %s Mbps\n' "Link rate" "$RATE"
+if [ "${RATE:-0}" = "0" ] || [ "$RATE" = "-" ]; then RATE_TXT="n/a (Mac idle, run again while using the network)"; else RATE_TXT="$RATE Mbps"; fi
+printf '  %-14s %s\n' "Link rate" "$RATE_TXT"
 printf '  %-14s %s\n' "Security" "${SEC//_/ }"
 
 [ "$RSSI" -lt -75 ] && add fail "Signal is very weak ($RSSI dBm). Move closer to the router, raise it off the floor, or keep walls and metal out of the way."
